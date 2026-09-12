@@ -17,9 +17,15 @@ export interface QueryPlan {
   filter?: string
 }
 
+export interface TableAlias {
+  alias: string
+  table: string
+}
+
 export interface ParsedQuery {
   type: 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE' | 'CREATE' | 'UNKNOWN'
   tables: string[]
+  aliases: TableAlias[]
   columns: string[]
   joins: { type: string; table: string; condition: string }[]
   whereConditions: string[]
@@ -53,16 +59,76 @@ const SCHEMA: SQLTable[] = [
   ]},
 ]
 
+// 不会被视为表别名的 SQL 关键字
+const RESERVED_WORDS = new Set([
+  'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'CROSS', 'FULL', 'ON',
+  'GROUP', 'ORDER', 'BY', 'LIMIT', 'HAVING', 'SET', 'VALUES', 'UNION', 'SELECT',
+  'FROM', 'AS', 'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'ASC', 'DESC', 'DISTINCT',
+])
+
+// 从 FROM / JOIN / INTO / UPDATE 子句提取表名与别名映射（含逗号分隔的多表 FROM）
+function parseTableAliases(sql: string): { tables: string[]; aliasMap: Record<string, string> } {
+  const tables: string[] = []
+  const aliasMap: Record<string, string> = {}
+  const addTable = (table?: string, alias?: string) => {
+    if (!table) return
+    const t = table.toLowerCase()
+    if (!tables.includes(t)) tables.push(t)
+    aliasMap[t] = t // 表名本身也作为可解析前缀
+    if (alias && !RESERVED_WORDS.has(alias.toUpperCase())) aliasMap[alias.toLowerCase()] = t
+  }
+  for (const m of sql.matchAll(/(?:FROM|JOIN|INTO|UPDATE)\s+([a-zA-Z_]\w*)(?:\s+(?:AS\s+)?([a-zA-Z_]\w*))?/gi)) {
+    addTable(m[1], m[2])
+  }
+  // FROM users u, orders o 形式中逗号后的额外表
+  for (const m of sql.matchAll(/FROM\s+([\s\S]*?)(?:\bWHERE\b|\bGROUP\s+BY\b|\bORDER\s+BY\b|\bHAVING\b|\bLIMIT\b|$)/gi)) {
+    const segment = m[1].replace(/\([^()]*\)/g, ' ') // 剔除括号内容（子查询/函数），避免误切分
+    for (const part of segment.split(',').slice(1)) {
+      const pm = part.trim().match(/^([a-zA-Z_]\w*)(?:\s+(?:AS\s+)?([a-zA-Z_]\w*))?/)
+      if (pm) addTable(pm[1], pm[2])
+    }
+  }
+  return { tables, aliasMap }
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+// 把表达式中的 别名.列 还原为 完整表名.列（跳过字符串字面量）
+export function restoreAliases(expr: string, aliasMap: Record<string, string>): string {
+  const aliases = Object.keys(aliasMap).filter(a => aliasMap[a] !== a).sort((a, b) => b.length - a.length)
+  if (!aliases.length) return expr
+  const pattern = new RegExp(`\\b(${aliases.map(escapeRegExp).join('|')})\\s*\\.\\s*`, 'gi')
+  return expr.split(/('[^']*'|"[^"]*")/).map((seg, i) =>
+    i % 2 === 1 ? seg : seg.replace(pattern, (_m, a: string) => aliasMap[a.toLowerCase()] + '.')
+  ).join('')
+}
+
 function parseSQL(sql: string): ParsedQuery {
+  sql = sql.replace(/;+\s*$/, '') // 去掉末尾分号，避免污染展示结果
   const up = sql.toUpperCase().trim()
-  const type = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE'].find(t => up.startsWith(t)) as ParsedQuery['type'] || 'UNKNOWN'
-  const tables = Array.from(sql.matchAll(/(?:FROM|JOIN|INTO|UPDATE)\s+([a-zA-Z_]\w*)/gi)).map(m => m[1].toLowerCase())
-  const columns = type === 'SELECT' ? Array.from(sql.matchAll(/SELECT\s+([\s\S]*?)\s+FROM/i)[0]?.[1]?.split(',').map(s => s.trim()) || []) : []
-  const joins = Array.from(sql.matchAll(/(LEFT|RIGHT|INNER|OUTER|CROSS|FULL)?\s*JOIN\s+([a-zA-Z_]\w*)\s+ON\s+([^JOIN|WHERE|GROUP|ORDER|LIMIT]+)/gi)).map(m => ({ type: (m[1] || 'INNER').trim(), table: m[2], condition: m[3].trim() }))
-  const whereMatch = sql.match(/WHERE\s+([\s\S]*?)(?:GROUP|ORDER|LIMIT|$)/i)
-  const whereConditions = whereMatch ? whereMatch[1].split(/\s+AND\s+|\s+OR\s+/i).map(s => s.trim()).filter(Boolean) : []
-  const orderBy = Array.from(sql.matchAll(/ORDER\s+BY\s+([\s\S]*?)(?:LIMIT|$)/i)[0]?.[1]?.split(',').map(s => s.trim()) || [])
-  const groupBy = Array.from(sql.matchAll(/GROUP\s+BY\s+([\s\S]*?)(?:HAVING|ORDER|LIMIT|$)/i)[0]?.[1]?.split(',').map(s => s.trim()) || [])
+  const type = (['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE'].find(t => up.startsWith(t)) as ParsedQuery['type']) || 'UNKNOWN'
+  const { tables, aliasMap } = parseTableAliases(sql)
+  const aliases: TableAlias[] = Object.entries(aliasMap)
+    .filter(([alias, table]) => alias !== table)
+    .map(([alias, table]) => ({ alias, table }))
+
+  const columns = (type === 'SELECT'
+    ? sql.match(/SELECT\s+([\s\S]*?)\s+FROM/i)?.[1]?.split(',').map(s => s.trim()) || []
+    : []
+  ).map(c => restoreAliases(c, aliasMap))
+
+  const joins = Array.from(sql.matchAll(/(LEFT|RIGHT|INNER|OUTER|CROSS|FULL)?\s*JOIN\s+([a-zA-Z_]\w*)(?:\s+(?:AS\s+)?([a-zA-Z_]\w*))?\s+ON\s+([\s\S]+?)(?=\s+(?:(?:LEFT|RIGHT|INNER|OUTER|CROSS|FULL)(?:\s+OUTER)?\s+)?JOIN\b|\s+WHERE\b|\s+GROUP\s+BY|\s+ORDER\s+BY|\s+HAVING\b|\s+LIMIT\b|$)/gi))
+    .map(m => ({ type: (m[1] || 'INNER').trim().toUpperCase(), table: m[2].toLowerCase(), condition: restoreAliases(m[4].trim(), aliasMap) }))
+
+  const whereMatch = sql.match(/WHERE\s+([\s\S]*?)(?:\bGROUP\b|\bORDER\b|\bLIMIT\b|$)/i)
+  const whereConditions = (whereMatch ? whereMatch[1].split(/\s+AND\s+|\s+OR\s+/i).map(s => s.trim()).filter(Boolean) : [])
+    .map(c => restoreAliases(c, aliasMap))
+  const orderBy = (sql.match(/ORDER\s+BY\s+([\s\S]*?)(?:\bLIMIT\b|$)/i)?.[1]?.split(',').map(s => s.trim()) || [])
+    .map(c => restoreAliases(c, aliasMap))
+  const groupBy = (sql.match(/GROUP\s+BY\s+([\s\S]*?)(?:\bHAVING\b|\bORDER\b|\bLIMIT\b|$)/i)?.[1]?.split(',').map(s => s.trim()) || [])
+    .map(c => restoreAliases(c, aliasMap))
   const limitMatch = sql.match(/LIMIT\s+(\d+)/i)
   const limit = limitMatch ? parseInt(limitMatch[1]) : undefined
 
@@ -72,11 +138,11 @@ function parseSQL(sql: string): ParsedQuery {
   const suggestions: string[] = []
   if (joins.length > 3) suggestions.push('连接表过多（>3），考虑分解查询')
   if (!whereConditions.length && type === 'SELECT') suggestions.push('无 WHERE 条件，将扫描全表')
-  if (sql.includes('SELECT *')) suggestions.push('避免 SELECT *，明确指定列名')
-  if (sql.toUpperCase().includes('LIKE '%')) suggestions.push('前缀通配符 LIKE '%...' 无法使用索引')
+  if (/SELECT\s+\*/i.test(sql)) suggestions.push('避免 SELECT *，明确指定列名')
+  if (/LIKE\s+'%/i.test(sql)) suggestions.push("前缀通配符 LIKE '%...' 无法使用索引")
   if (!limit && type === 'SELECT') suggestions.push('建议添加 LIMIT 限制结果集大小')
 
-  return { type, tables, columns, joins, whereConditions, orderBy, groupBy, limit, complexity, suggestions, estimatedCost: Math.round(estimatedCost) }
+  return { type, tables, aliases, columns, joins, whereConditions, orderBy, groupBy, limit, complexity, suggestions, estimatedCost: Math.round(estimatedCost) }
 }
 
 function buildPlan(parsed: ParsedQuery): QueryPlan {
@@ -94,25 +160,25 @@ function buildPlan(parsed: ParsedQuery): QueryPlan {
 }
 
 export const SQL_TEMPLATES = [
-  { name: '基础查询', sql: 'SELECT id, username, email
+  { name: '基础查询', sql: `SELECT id, username, email
 FROM users
 WHERE status = 'active'
-LIMIT 100;' },
-  { name: '多表JOIN', sql: 'SELECT u.username, o.id AS order_id, p.name AS product, o.amount
+LIMIT 100;` },
+  { name: '多表JOIN', sql: `SELECT u.username, o.id AS order_id, p.name AS product, o.amount
 FROM users u
 INNER JOIN orders o ON u.id = o.user_id
 INNER JOIN products p ON o.product_id = p.id
 WHERE o.status = 'completed'
 ORDER BY o.created_at DESC
-LIMIT 50;' },
-  { name: '聚合分析', sql: 'SELECT c.name AS category, COUNT(o.id) AS order_count, SUM(o.amount) AS revenue, AVG(o.amount) AS avg_amount
+LIMIT 50;` },
+  { name: '聚合分析', sql: `SELECT c.name AS category, COUNT(o.id) AS order_count, SUM(o.amount) AS revenue, AVG(o.amount) AS avg_amount
 FROM categories c
 LEFT JOIN products p ON c.id = p.category_id
 LEFT JOIN orders o ON p.id = o.product_id
 GROUP BY c.id, c.name
 HAVING COUNT(o.id) > 10
-ORDER BY revenue DESC;' },
-  { name: '子查询', sql: 'SELECT username, email
+ORDER BY revenue DESC;` },
+  { name: '子查询', sql: `SELECT username, email
 FROM users
 WHERE id IN (
   SELECT DISTINCT user_id
@@ -120,10 +186,10 @@ WHERE id IN (
   WHERE amount > 1000
   AND created_at >= '2024-01-01'
 )
-ORDER BY username;' },
-  { name: '全表扫描', sql: 'SELECT *
+ORDER BY username;` },
+  { name: '全表扫描', sql: `SELECT *
 FROM orders
-WHERE YEAR(created_at) = 2024;' },
+WHERE YEAR(created_at) = 2024;` },
 ]
 
 export const SCHEMA_TABLES = SCHEMA

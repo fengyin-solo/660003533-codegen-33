@@ -2,7 +2,7 @@
   <div class="min-h-screen bg-slate-900 text-slate-200">
     <header class="border-b border-slate-700 px-6 py-4">
       <h1 class="text-2xl font-bold text-cyan-400">SQL 查询可视化与执行计划分析器</h1>
-      <p class="text-sm text-slate-500 mt-1">SQL语法解析 · 执行计划树 · ER图 · 复杂度评分 · 优化建议</p>
+      <p class="text-sm text-slate-500 mt-1">SQL语法解析 · 表别名还原 · 执行计划树 · ER图 · 复杂度评分 · 优化建议</p>
     </header>
     <div class="flex flex-col lg:flex-row gap-4 p-4">
       <div class="lg:w-2/5 space-y-4">
@@ -46,6 +46,32 @@
             <div class="bg-slate-900 rounded p-2 text-center"><div class="text-xs text-slate-500 mb-1">复杂度</div><div class="font-bold" :class="store.complexityLabel.color">{{ store.complexityLabel.label }}</div></div>
             <div class="bg-slate-900 rounded p-2 text-center"><div class="text-xs text-slate-500 mb-1">JOIN数</div><div class="text-orange-400 font-bold">{{ store.parsed.joins.length }}</div></div>
             <div class="bg-slate-900 rounded p-2 text-center"><div class="text-xs text-slate-500 mb-1">预估行数</div><div class="text-purple-400 font-bold">{{ store.parsed.estimatedCost }}</div></div>
+          </div>
+          <div v-if="store.parsed.aliases.length" class="mb-4">
+            <div class="text-xs text-slate-500 mb-1">表别名映射（已自动还原为完整表名）</div>
+            <div class="flex flex-wrap gap-2">
+              <span v-for="a in store.parsed.aliases" :key="a.alias" class="text-xs font-mono bg-cyan-900/30 border border-cyan-700 text-cyan-300 rounded px-2 py-0.5">{{ a.alias }} → {{ a.table }}</span>
+            </div>
+          </div>
+          <div class="space-y-2 mb-4">
+            <div v-if="store.parsed.columns.length">
+              <div class="text-xs text-slate-500 mb-1">查询列</div>
+              <div class="flex flex-wrap gap-1">
+                <span v-for="(c, i) in store.parsed.columns" :key="i" class="text-xs font-mono bg-slate-900 border border-slate-700 text-slate-300 rounded px-2 py-0.5">{{ c }}</span>
+              </div>
+            </div>
+            <div v-if="store.parsed.joins.length">
+              <div class="text-xs text-slate-500 mb-1">关联条件</div>
+              <div v-for="(j, i) in store.parsed.joins" :key="i" class="text-xs font-mono bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-300">
+                <span class="text-orange-400">{{ j.type }} JOIN</span> {{ j.table }} <span class="text-slate-500">ON</span> {{ j.condition }}
+              </div>
+            </div>
+            <div v-if="store.parsed.whereConditions.length">
+              <div class="text-xs text-slate-500 mb-1">过滤条件</div>
+              <div class="flex flex-wrap gap-1">
+                <span v-for="(w, i) in store.parsed.whereConditions" :key="i" class="text-xs font-mono bg-slate-900 border border-slate-700 text-slate-300 rounded px-2 py-0.5">{{ w }}</span>
+              </div>
+            </div>
           </div>
           <div v-if="store.parsed.suggestions.length" class="space-y-1">
             <div class="text-xs text-slate-500 mb-1">优化建议</div>
@@ -93,6 +119,7 @@ const PlanNode = defineComponent({
           h('span', { style: `color: ${opColor}; font-weight: bold` }, n.operation),
           n.table ? h('span', { style: 'color: #94a3b8' }, ` on ${n.table}`) : null,
           n.index ? h('span', { style: 'color: #eab308' }, ` [${n.index}]`) : null,
+          n.filter ? h('span', { style: 'color: #c084fc' }, ` ⟨${n.filter}⟩`) : null,
           h('span', { style: 'color: #64748b' }, ` cost=${n.cost.toFixed(1)} rows=${n.rows}`),
         ]),
         ...(n.children || []).map((child: any) => h(PlanNode, { node: child, depth: (props.depth || 0) + 1 }))
